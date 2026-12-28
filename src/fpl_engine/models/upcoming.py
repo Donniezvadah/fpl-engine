@@ -61,6 +61,10 @@ def build_prediction_rows(
         history = history[
             (history["season"] != target_season) | (history["event"] < cutoff_gw)
         ]
+        # Results from the cutoff onwards are unknown at that deadline, so they must
+        # not feed team form either.
+        unseen = (fixtures["season"] == target_season) & ~(fixtures["event"] < cutoff_gw)
+        fixtures = fixtures.assign(finished=fixtures["finished"].astype(bool) & ~unseen)
 
     future = synthesize_future_rows(target_season, players, fixtures, target_gws)
     if future.empty:
@@ -104,7 +108,7 @@ def dedupe_to_gw_level(pred: pd.DataFrame) -> pd.DataFrame:
     sums = {
         c: "sum"
         for c in pred.columns
-        if c.startswith(("xp", "composed_", "direct_", "e_", "lambda_")) or c in ("p_cs",)
+        if c.startswith(("xp", "composed_", "direct_", "tweedie_", "hurdle_", "e_", "lambda_")) or c in ("p_cs",)
     }
     agg = {**first_cols, **sums}
     agg = {k: v for k, v in agg.items() if k in pred.columns}

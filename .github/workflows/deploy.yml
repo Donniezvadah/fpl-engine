@@ -2,9 +2,10 @@ name: Build and deploy dashboard
 
 on:
   schedule:
-    # 07:00 UTC Thursday and Friday — after midweek results land and before
-    # typical Friday/Saturday deadlines, so the published numbers are fresh.
-    - cron: "0 7 * * 4,5"
+    # Tuesday and Friday, early: before midweek deadlines (Tuesday evening) and
+    # weekend ones (Friday evening / Saturday). Each run recalibrates the model.
+    # Off the hour because GitHub delays jobs queued on it, often by several hours.
+    - cron: "17 4 * * 2,5"
   workflow_dispatch:
     inputs:
       backfill:
@@ -19,7 +20,7 @@ on:
       - ".github/workflows/deploy.yml"
 
 permissions:
-  contents: write  # lets the build save each week's predictions (reviews/)
+  contents: write  # lets the build save predictions (reviews/) and weights (calibration/)
   pages: write
   id-token: write
 
@@ -75,6 +76,13 @@ jobs:
           FPL_TEAM_ID: ${{ vars.FPL_TEAM_ID }}
         run: uv run fpl sync-team || echo "no squad published yet — staying in draft mode"
 
+      # Refit the ensemble weights on the latest results. Skipped for code pushes so
+      # it stays twice a week; a failure keeps the last saved weights.
+      - name: Calibrate the model
+        if: github.event_name != 'push'
+        continue-on-error: true
+        run: uv run fpl calibrate
+
       - name: Generate site data
         env:
           # Falls back to 0 (draft mode) when the variable is not configured.
@@ -88,9 +96,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add reviews
+          git add reviews calibration
           if ! git diff --cached --quiet; then
-            git commit -m "Save gameweek predictions for the weekly review"
+            git commit -m "Save gameweek predictions and model calibration"
             git pull --rebase origin main && git push origin HEAD:main || echo "could not save predictions; review will fall back to a replay"
           fi
 

@@ -1,9 +1,10 @@
 """End-to-end per-gameweek expected-points prediction.
 
 `PointsPredictor.fit(train_df, fixtures, teams)` trains the minutes model, the
-Dixon-Coles team model, and the direct LightGBM model. `predict(rows)` produces a
-frame with per-fixture xP (mean + variance) from both model families plus the
-ensemble blend. The same object serves the backtest (fit on past GWs, predict the
+Dixon-Coles team model, and the direct LightGBM models. `predict(rows)` produces a
+frame with per-fixture xP (mean + variance) from every learner plus the ensemble
+blend, whose weights come from `calibration.py` (equal unless calibrated ones are
+passed in). The same object serves the backtest (fit on past GWs, predict the
 next) and live recommendations (fit on everything, predict upcoming fixtures).
 """
 
@@ -16,29 +17,23 @@ import numpy as np
 import pandas as pd
 
 from ..rules.constants import SeasonRules
-from .direct import DirectPointsModel
+from .calibration import EQUAL_WEIGHTS
+from .direct import TWEEDIE_PARAMS, DirectPointsModel
 from .dixon_coles import DixonColesModel, matches_frame
 from .minutes import MinutesModel, availability_from_flags
 from .points import compose_xp
 
-# Weight on the Poisson-composed model in the blend with the direct LightGBM one.
-# Fitted by the walk-forward backtest, which minimises MAE over 2025-26 and lands
-# on 0.65 now that the direct model is regularised (it was 0.80 before). It was
-# previously hardcoded to 0.50 and the fitted value was computed but never fed
-# back, so live predictions systematically over-weighted the direct model. That model extrapolates from a player's historical scoring rather than
-# his current rates, which inflated established names -- it had Haaland at 11.6
-# expected points against the composed model's 6.5, and the Monte Carlo simulator
-# (independently built on the same Poisson components) agreed with the latter.
-# Re-run `fpl backtest` after any model change and update this if the fit moves.
-DEFAULT_COMPOSED_WEIGHT = 0.65
-
-
 @dataclass
 class PointsPredictor:
     rules: SeasonRules
-    composed_weight: float = DEFAULT_COMPOSED_WEIGHT
+    weights: dict[str, float] = field(default_factory=lambda: dict(EQUAL_WEIGHTS))
     minutes_model: MinutesModel = field(default_factory=MinutesModel)
     direct_model: DirectPointsModel = field(default_factory=DirectPointsModel)
+    tweedie_model: DirectPointsModel = field(
+        default_factory=lambda: DirectPointsModel(TWEEDIE_PARAMS)
+    )
+    # Trained only on rows where the player appeared: points given that he plays.
+    hurdle_model: DirectPointsModel = field(default_factory=DirectPointsModel)
     dc_model: DixonColesModel = field(default_factory=DixonColesModel)
     team_code_by_id: dict[tuple[str, int], int] = field(default_factory=dict)
 
@@ -51,6 +46,8 @@ class PointsPredictor:
     ) -> "PointsPredictor":
         self.minutes_model.fit(train_df)
         self.direct_model.fit(train_df)
+        self.tweedie_model.fit(train_df)
+        self.hurdle_model.fit(train_df[train_df["minutes"] > 0], n_rounds=300)
         self.dc_model.fit(matches_frame(fixtures, teams), as_of=as_of)
         self.team_code_by_id = {
             (r.season, r.team_id): r.code for r in teams.itertuples(index=False)
@@ -109,23 +106,39 @@ class PointsPredictor:
             rules=self.rules,
         )
 
-        direct_mean, direct_var = self.direct_model.predict(rows)
-        # The direct model learned realized points including zeros from absences;
-        # at prediction time availability flags must gate it too.
-        if availability is not None:
-            direct_mean = direct_mean * np.clip(availability, 0.0, 1.0)
+        means = {"composed": composed.total}
+        variances = {"composed": composed.variance}
+        # These learned realized points including zeros from absences; at prediction
+        # time availability flags must gate them too.
+        fit_to_play = 1.0 if availability is None else np.clip(availability, 0.0, 1.0)
+        for name, model in (("direct", self.direct_model), ("tweedie", self.tweedie_model)):
+            mean, variances[name] = model.predict(rows)
+            means[name] = mean * fit_to_play
+        # p_play already carries availability. Var = p*Var|play + p(1-p)*mean|play^2.
+        given_play, var_play = self.hurdle_model.predict(rows)
+        means["hurdle"] = given_play * mins.p_play
+        variances["hurdle"] = (
+            mins.p_play * var_play + mins.p_play * (1 - mins.p_play) * given_play**2
+        )
 
-        w = self.composed_weight
-        xp = w * composed.total + (1 - w) * direct_mean
-        xp_var = w**2 * composed.variance + (1 - w) ** 2 * direct_var
+        total_w = sum(self.weights.values())
+        xp = sum(w * means[m] for m, w in self.weights.items())
+        # Mixture variance: the learners' own spread plus how much they disagree. They
+        # see the same data, so averaging them does not cancel outcome noise.
+        centre = xp / total_w
+        xp_var = sum(
+            w / total_w * (variances[m] + (means[m] - centre) ** 2)
+            for m, w in self.weights.items()
+        )
 
         out = rows[
             ["season", "player_id", "event", "fixture_id", "team_id", "opponent_team", "was_home", "position", "value"]
         ].copy()
         for k, v in composed.as_dict().items():
             out[f"composed_{k}" if k in ("xp", "xp_var") else k] = v
-        out["direct_xp"] = direct_mean
-        out["direct_xp_var"] = direct_var
+        for name in ("direct", "tweedie", "hurdle"):
+            out[f"{name}_xp"] = means[name]
+            out[f"{name}_xp_var"] = variances[name]
         out["xp"] = xp
         out["xp_var"] = xp_var
         out["p_start"] = mins.p_start

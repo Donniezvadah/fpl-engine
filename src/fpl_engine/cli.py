@@ -95,6 +95,17 @@ def backtest(
 
 
 @app.command()
+def calibrate() -> None:
+    """Refit the ensemble weights on recent walk-forward predictions."""
+    from .backtest.harness import run_calibration
+    from .models.calibration import save
+
+    result = run_calibration()
+    console.print(result)
+    console.print(f"saved to {save(result)}")
+
+
+@app.command()
 def recommend(
     horizon: int = typer.Option(6, help="Gameweeks to plan ahead."),
     sims: int = typer.Option(10_000, help="Monte Carlo simulations."),

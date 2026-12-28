@@ -1,6 +1,12 @@
-"""Direct gradient-boosted points model.
+"""Direct gradient-boosted points models.
 
-A LightGBM regressor straight from features to total_points. It complements the
+LightGBM regressors straight from features to total_points. Three variants, chosen
+because they fail differently, feed the ensemble:
+
+- direct:  squared error on every row;
+- tweedie: a zero-heavy skewed likelihood, closer to how points are distributed;
+- hurdle:  points given that he plays, times the minutes model's P(play).
+ It complements the
 Poisson-composed model: composition encodes the scoring rules exactly but relies
 on its component estimates; the direct model finds interactions the composition
 misses (e.g. bonus clustering, defcon-heavy roles). The ensemble blends them.
@@ -33,8 +39,28 @@ _LGB_PARAMS = {
 }
 
 
+TWEEDIE_PARAMS = {
+    **_LGB_PARAMS,
+    "objective": "tweedie",
+    "metric": "tweedie",
+    "tweedie_variance_power": 1.3,
+    "lambda_l2": 1.0,
+}
+
+# Each season back counts this much less: roles, rules and scoring drift (defensive
+# contribution points, for one, only exist from 2025-26).
+SEASON_DECAY = 0.6
+
+
+def season_weights(season: pd.Series) -> np.ndarray:
+    """Training weight per row, decaying with the number of seasons ago."""
+    newest_first = sorted(season.unique(), reverse=True)
+    return season.map({s: SEASON_DECAY**k for k, s in enumerate(newest_first)}).to_numpy(float)
+
+
 class DirectPointsModel:
-    def __init__(self) -> None:
+    def __init__(self, params: dict | None = None) -> None:
+        self.params = params or _LGB_PARAMS
         self.model: lgb.Booster | None = None
         # Residual std per predicted-points bucket, for uncertainty estimates.
         self.bucket_edges: np.ndarray | None = None
@@ -43,7 +69,10 @@ class DirectPointsModel:
     def fit(self, df: pd.DataFrame, n_rounds: int = 400) -> "DirectPointsModel":
         X = df[FEATURE_COLUMNS]
         y = df["total_points"].astype(float)
-        self.model = lgb.train(_LGB_PARAMS, lgb.Dataset(X, label=y), num_boost_round=n_rounds)
+        if self.params["objective"] == "tweedie":
+            y = y.clip(lower=0.0)  # the likelihood is undefined below zero
+        data = lgb.Dataset(X, label=y, weight=season_weights(df["season"]))
+        self.model = lgb.train(self.params, data, num_boost_round=n_rounds)
 
         pred = np.asarray(self.model.predict(X), dtype=float)
         resid = y.values - pred

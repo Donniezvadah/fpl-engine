@@ -1,0 +1,15 @@
+{
+  "calibrated_at": "2026-12-28T16:03:08+00:00",
+  "weights": {
+    "composed": 0.2574,
+    "direct": 0.2611,
+    "tweedie": 0.2614,
+    "hurdle": 0.2552
+  },
+  "accepted": true,
+  "gameweeks": 38,
+  "rows": 9889,
+  "through": "2026-27 GW17",
+  "holdout_rmse": 2.925,
+  "holdout_rmse_equal": 2.9268
+}

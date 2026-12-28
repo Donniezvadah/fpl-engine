@@ -152,6 +152,29 @@ def load_teams(seasons: list[str]) -> pd.DataFrame:
     return pd.read_sql(q, engine)
 
 
+def _rolling_prior(df: pd.DataFrame, col: str, window: int, keys: list[str], how: str) -> pd.Series:
+    """Rolling `how` ("sum" or "mean") of `col` over the previous `window` rows per group.
+
+    shift(1) excludes the current row. Uses pandas' native grouped rolling, which is
+    tens of times faster than a Python function per player.
+    """
+    shifted = df.groupby(keys, sort=False)[col].shift(1)
+    rolled = shifted.groupby([df[k] for k in keys], sort=False).rolling(window, min_periods=1)
+    out = getattr(rolled, how)()
+    return out.droplevel(list(range(len(keys)))).reindex(df.index)
+
+
+def _recorded_minutes(df: pd.DataFrame, stat: str) -> pd.Series:
+    """Minutes, zeroed in gameweeks where `stat` was not being recorded at all.
+
+    The archive stores a stat that did not exist yet as 0 (defensive contributions
+    before 2025-26, expected goals and starts in early 2022-23). Counting those
+    minutes reads "not measured" as "never did it" and drags the player's rate down.
+    """
+    recorded = df.groupby(["season", "event"])[stat].transform("sum") > 0
+    return df["minutes"].where(recorded, 0)
+
+
 def _trailing_sums(
     df: pd.DataFrame, stat: str, window: int, keys: list[str]
 ) -> tuple[pd.Series, pd.Series]:
@@ -160,9 +183,9 @@ def _trailing_sums(
     shift(1) excludes the current row's own match, so a feature can never see
     the outcome it is used to predict.
     """
-    g = df.groupby(keys, sort=False)
-    stat_sum = g[stat].transform(lambda s: s.shift(1).rolling(window, min_periods=1).sum())
-    min_sum = g["minutes"].transform(lambda s: s.shift(1).rolling(window, min_periods=1).sum())
+    work = df[keys].assign(stat=df[stat], minutes=_recorded_minutes(df, stat))
+    stat_sum = _rolling_prior(work, "stat", window, keys, "sum")
+    min_sum = _rolling_prior(work, "minutes", window, keys, "sum")
     return stat_sum.fillna(0.0), min_sum.fillna(0.0)
 
 
@@ -205,9 +228,7 @@ def _blended_rolling_mean(
     reads a rested starter as a benchwarmer -- it put Haaland, a 34-start season
     behind him, at a 53% chance of starting the opener.
     """
-    within = df.groupby([SEASON_KEY, PLAYER_KEY], sort=False)[col].transform(
-        lambda s: s.shift(1).rolling(window, min_periods=1).mean()
-    ).fillna(0.0)
+    within = _rolling_prior(df, col, window, [SEASON_KEY, PLAYER_KEY], "mean").fillna(0.0)
     if pseudocount <= 0:
         return within
 
@@ -252,7 +273,8 @@ def _prior_season_rate(df: pd.DataFrame, stat: str, league_prior: float) -> pd.S
     Computed once per (player, season) from completed prior seasons only, so it
     is constant within a season and carries no within-season leakage.
     """
-    by_ps = df.groupby([PLAYER_KEY, SEASON_KEY], sort=True)[[stat, "minutes"]].sum()
+    work = df[[PLAYER_KEY, SEASON_KEY, stat]].assign(minutes=_recorded_minutes(df, stat))
+    by_ps = work.groupby([PLAYER_KEY, SEASON_KEY], sort=True)[[stat, "minutes"]].sum()
     # Cumulative totals over strictly earlier seasons for the same player.
     cum = by_ps.groupby(level=0).cumsum().groupby(level=0).shift(1)
     minutes = cum["minutes"]
@@ -261,6 +283,30 @@ def _prior_season_rate(df: pd.DataFrame, stat: str, league_prior: float) -> pd.S
     rate = rate.where(minutes >= _MIN_PRIOR_MINUTES)
     mapped = pd.MultiIndex.from_arrays([df[PLAYER_KEY], df[SEASON_KEY]]).map(rate)
     return pd.Series(mapped, index=df.index, dtype="float64").fillna(league_prior)
+
+
+def _upcoming_team_form(
+    fixtures: pd.DataFrame, played: pd.DataFrame, window: int
+) -> pd.DataFrame:
+    """Form rows for unplayed fixtures: each club's mean over its latest matches.
+
+    Without these, upcoming gameweeks found no form to join and every club fell back
+    to the same league-average constant, so live predictions ignored team form that
+    the models had been trained to use.
+    """
+    todo = fixtures[~fixtures["finished"].astype(bool) & fixtures["event"].notna()]
+    sides = pd.concat(
+        [todo[["season", "event", c]].rename(columns={c: "team"}) for c in ("team_h", "team_a")]
+    )
+    latest = (
+        played.groupby(["season", "team"], sort=False)
+        .tail(window)
+        .groupby(["season", "team"])[["gf", "ga"]]
+        .mean()
+        .rename(columns={"gf": "goals_for_r6", "ga": "goals_against_r6"})
+        .reset_index()
+    )
+    return sides.merge(latest, on=["season", "team"], how="inner")
 
 
 def _team_rolling_goals(fixtures: pd.DataFrame, window: int = 6) -> pd.DataFrame:
@@ -283,12 +329,26 @@ def _team_rolling_goals(fixtures: pd.DataFrame, window: int = 6) -> pd.DataFrame
     league_gf = matches["gf"].mean()
     matches["goals_for_r6"] = matches["goals_for_r6"].fillna(league_gf)
     matches["goals_against_r6"] = matches["goals_against_r6"].fillna(league_gf)
+    matches = pd.concat([matches, _upcoming_team_form(fixtures, matches, window)])
     # A team can play twice in a GW; average the trailing values in that case.
     return (
         matches.groupby(["season", "team", "event"])[["goals_for_r6", "goals_against_r6"]]
         .mean()
         .reset_index()
     )
+
+
+def _ownership_fraction(df: pd.DataFrame) -> pd.Series:
+    """Fraction of managers owning each player, the scale the live API reports.
+
+    Every squad holds 15 players, so the number of managers is total selections / 15.
+    Blank gameweeks list fewer players, hence the running maximum: entries only grow.
+    """
+    per_player = df.drop_duplicates(["season", "event", "player_id"])
+    managers = per_player.groupby(["season", "event"])["selected"].sum() / 15.0
+    managers = managers.groupby(level="season").cummax().rename("managers")
+    total = df[["season", "event"]].join(managers, on=["season", "event"])["managers"]
+    return (df["selected"] / total.where(total > 0)).fillna(0.0).clip(0.0, 1.0)
 
 
 # Priors (league-typical per-90 rates) used for shrinkage of thin samples.
@@ -344,7 +404,12 @@ def compute_features(
     # Targets.
     df["played"] = (df["minutes"] > 0).astype(int)
     df["played60"] = (df["minutes"] >= 60).astype(int)
-    df["started"] = df["started"].fillna(df["minutes"] >= 60).astype(int)
+    # Where starts were not recorded (null, or zero for a whole gameweek in early
+    # 2022-23), infer them from minutes.
+    unrecorded = df.groupby(["season", "event"])["started"].transform("sum") == 0
+    df["started"] = (
+        df["started"].mask(df["started"].isna() | unrecorded, df["minutes"] >= 60).astype(int)
+    )
 
     df["last1_minutes"] = _blended_rolling_mean(df, "minutes", 1, carryover_pseudocount)
     for win in (SHORT_WIN, LONG_WIN):
@@ -371,9 +436,7 @@ def compute_features(
     df["bonus90"] = _per90_trailing(df, "bonus", 2 * LONG_WIN, _PRIORS["bonus"])
     df["points90"] = _per90_trailing(df, "total_points", LONG_WIN, _PRIORS["total_points"])
 
-    # Ownership as a fraction of the max (selected counts scale with total entries).
-    season_max = df.groupby("season")["selected"].transform("max").replace(0, 1)
-    df["own_pct"] = df["selected"] / season_max
+    df["own_pct"] = _ownership_fraction(df)
 
     # Team/opponent rolling goals.
     team_roll = _team_rolling_goals(fixtures)

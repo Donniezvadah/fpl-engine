@@ -187,3 +187,39 @@ class TestFutureRowsDoNotDegrade:
         real = feats[~feats["synthetic"].fillna(False)]
         # The one real row has nothing before it, so its window is still empty.
         assert real["roll4_minutes"].iloc[0] == 0.0
+
+
+class TestLiveMatchesTraining:
+    """Features for upcoming fixtures must mean what they meant in training."""
+
+    def test_upcoming_fixture_gets_real_team_form(self):
+        fx = _fixtures([("2026-27", 1, 1), ("2026-27", 2, 2), ("2026-27", 3, 3)])
+        fx["finished"] = [True, True, False]
+        df = pd.DataFrame([_pgw("2026-27", 1, 100, gw, gw) for gw in (1, 2, 3)])
+        live = compute_features(df, fx).set_index("event").loc[3]
+        # Team 1 won both matches 2-1; the old fallback gave every club 1.4.
+        assert live["team_goals_for_r6"] == 2.0
+        assert live["team_goals_against_r6"] == 1.0
+        assert live["opp_goals_for_r6"] == 1.0
+
+    def test_ownership_is_a_fraction_of_managers(self):
+        fx = _fixtures([("2026-27", 1, 1)])
+        # 15 players picked by all 1000 managers' worth of slots: 14 at 1000, two at 500.
+        picks = [1000] * 14 + [500, 500]
+        df = pd.DataFrame(
+            [_pgw("2026-27", i, 100 + i, 1, 1, selected=n) for i, n in enumerate(picks)]
+        )
+        own = compute_features(df, fx).sort_values("player_id")["own_pct"]
+        assert own.iloc[0] == 1.0
+        assert own.iloc[-1] == 0.5
+
+    def test_unrecorded_stat_does_not_drag_the_rate_down(self):
+        """Defensive contributions are stored as 0 before the rule existed."""
+        old = [("2024-25", gw, gw) for gw in range(1, 11)]
+        fx = _fixtures([*old, ("2025-26", 1, 101)])
+        df = pd.DataFrame(
+            [_pgw(s, 1, 100, gw, fid) for s, gw, fid in old]
+            + [_pgw("2025-26", 1, 100, 1, 101, defensive_contribution=12)]
+        )
+        out = compute_features(df, fx)
+        assert out[out["season"] == "2025-26"]["defcon90"].iloc[0] == 6.0  # league prior

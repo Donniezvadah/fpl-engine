@@ -20,6 +20,7 @@ from sqlalchemy import select
 from ..config import settings
 from ..db.models import Fixture, MyTeamPick, MyTeamState, Player, PlayerGameweek
 from ..db.session import get_engine
+from ..models.calibration import load_weights
 from ..models.features import (
     build_feature_frame,
     load_fixtures,
@@ -244,7 +245,7 @@ def build_weekly_report(
         ]
     teams = load_teams(seasons)
 
-    predictor = PointsPredictor(rules).fit(train_df, fx_train, teams)
+    predictor = PointsPredictor(rules, weights=load_weights()).fit(train_df, fx_train, teams)
     pred = predictor.predict(rows, availability=availability)
     # Carry rate features into the simulator.
     for c in ("saves90", "defcon90"):

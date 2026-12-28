@@ -9,9 +9,12 @@ uncertainty-aware. Target: maximize expected season points.
   incl. xG/xA/defensive contributions) plus multi-season history from the community
   archive, into a local SQLite database.
 - **Prediction models** — a minutes model (LightGBM: P(start), P(60+)), a Dixon-Coles
-  team goal model (time-decayed), empirical-Bayes player rates, and a direct
-  gradient-boosted points model, blended into per-player per-GW expected points with
-  variance.
+  team goal model (time-decayed), empirical-Bayes player rates, and three gradient-boosted
+  points models (squared-error, Tweedie, hurdle), averaged with the composed model into
+  per-player per-GW expected points with variance.
+- **Twice-weekly calibration** — `fpl calibrate` refits the ensemble weights on the last 38
+  gameweeks of walk-forward predictions, pulled toward equal weights, and only accepts them
+  if they held up on the latest six. Weights live in `calibration/weights.json`.
 - **Walk-forward backtest** — replays past seasons using only information available at
   each deadline; model changes must not regress it.
 - **MILP optimizer** — best legal squad/XI/captain (PuLP/CBC), a multi-gameweek transfer
@@ -38,13 +41,15 @@ uv run fpl sync-team
 uv run fpl backtest --season 2025-26 --train-season 2023-24 --train-season 2024-25
 
 # weekly decisions
+uv run fpl calibrate                           # refit ensemble weights (CI does this Tue + Fri)
 uv run fpl recommend
 uv run fpl api                                 # JSON API for the local dashboard
 ```
 
 ## The dashboard
 
-A GitHub Actions workflow rebuilds the site twice a week and publishes it to
+A GitHub Actions workflow recalibrates the model and rebuilds the site every Tuesday
+and Friday, and publishes it to
 GitHub Pages, so the current gameweek's numbers are always a URL away. The page
 is a **static export** — the engine bakes its output into a single `data.json`
 and every filter, sort and re-ranking runs in the browser, so there is no server
@@ -91,5 +96,5 @@ uv run fpl refresh
    independently of the optimizer.
 3. **Uncertainty first** — all predictions carry variance; the simulator models the
    correlations that matter (teammates, clean sheets, captaincy).
-4. **Backtest is the gate** — walk-forward replay decides ensemble weights and vetoes
+4. **Backtest is the gate** — walk-forward replay fits the ensemble weights and vetoes
    regressions.

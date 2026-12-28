@@ -340,7 +340,7 @@ def _comments(r: dict[str, Any]) -> list[str]:
     m = r["model"]
     out.append(
         f"Model check on the {m['n']} players who played (players who did not play are excluded, as in the backtest): average error {m['mae']} points "
-        f"(2025-26 backtest: 1.95). Its ten highest-rated players averaged {m['top10_actual']} points "
+        f"(2025-26 backtest: 1.97). Its ten highest-rated players averaged {m['top10_actual']} points "
         f"against {m['league_actual']} for everyone, so the ranking held up even where single results did not."
     )
     if r["provisional"]:

@@ -6,7 +6,7 @@ season points (target: top-100 overall). Local-first: SQLite, no Docker/Redis.
 ## Commands
 - `uv sync` — install deps
 - `uv run pytest` — run tests
-- `uv run fpl --help` — CLI (update / backtest / recommend / plan / api)
+- `uv run fpl --help` — CLI (update / calibrate / backtest / recommend / export / api)
 
 ## Architecture
 - `src/fpl_engine/rules/` — pure-function FPL rules engine (scoring, squad legality,
@@ -14,7 +14,8 @@ season points (target: top-100 overall). Local-first: SQLite, no Docker/Redis.
   Everything downstream (optimizer, simulator) must validate against this module.
 - `src/fpl_engine/ingest/` — official FPL API client + vaastav historical CSV loader → SQLite.
 - `src/fpl_engine/models/` — prediction layer. Every model outputs (mean, variance).
-  Poisson-composed xP + LightGBM direct xP, blended by backtest-fit ensemble weights.
+  Poisson-composed xP + three LightGBM points models, blended with weights from
+  `calibration/weights.json` (`fpl calibrate`, run by CI Tuesday and Friday).
 - `src/fpl_engine/optim/` — PuLP MILP: squad/XI/captain, multi-GW transfer planner, chip timing.
 - `src/fpl_engine/sim/` — vectorized Monte Carlo over correlated scorelines.
 - `src/fpl_engine/backtest/` — walk-forward replay of past seasons; the gate for model changes.

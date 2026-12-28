@@ -5,7 +5,8 @@ before the target GW (plus earlier seasons), then predict the target GW. Because
 the feature pipeline is shift(1)-rolling and Dixon-Coles is refit on a filtered
 match list, no information from the target GW or later can leak into predictions.
 
-Outputs per-GW and aggregate metrics for the ensemble and for naive baselines
+Outputs per-GW and aggregate metrics for the ensemble (equal weights, so the result is
+never flattered by weights fitted on the season being replayed) and for naive baselines
 (trailing 4-GW form, season points-per-game). A model change is acceptable only
 if it does not regress these metrics.
 """
@@ -20,8 +21,10 @@ from rich.console import Console
 from rich.table import Table
 from scipy.stats import spearmanr
 
+from ..models.calibration import LEARNERS, WINDOW_GWS, calibrate, fit_weights
 from ..models.features import (
     CARRYOVER_PSEUDOCOUNT,
+    available_seasons,
     build_feature_frame,
     latest_backtestable_season,
     load_fixtures,
@@ -29,7 +32,7 @@ from ..models.features import (
     training_seasons_for,
 )
 from ..models.predictor import PointsPredictor
-from ..rules.constants import rules_for
+from ..rules.constants import SEASON_RULES, rules_for
 
 console = Console()
 
@@ -39,15 +42,15 @@ class BacktestResult:
     season: str
     per_gw: pd.DataFrame
     predictions: pd.DataFrame
-    ensemble_weight: float
+    weights: dict[str, float]
     summary: dict[str, float] = field(default_factory=dict)
 
     def print_report(self) -> None:
         t = Table(title=f"Walk-forward backtest — {self.season}")
         t.add_column("metric")
         t.add_column("ensemble", justify="right")
-        t.add_column("composed", justify="right")
-        t.add_column("direct", justify="right")
+        for name in LEARNERS:
+            t.add_column(name, justify="right")
         t.add_column("form4", justify="right")
         t.add_column("season_ppg", justify="right")
         for metric in ("mae", "rmse", "spearman"):
@@ -55,14 +58,15 @@ class BacktestResult:
                 metric,
                 *(
                     f"{self.summary.get(f'{m}_{metric}', float('nan')):.4f}"
-                    for m in ("xp", "composed", "direct", "form4", "ppg")
+                    for m in ("xp", *LEARNERS, "form4", "ppg")
                 ),
             )
         console.print(t)
         console.print(
             f"captain hit rate (model pick in actual top-5): "
             f"{self.summary.get('captain_top5_rate', float('nan')):.1%} | "
-            f"best-ensemble weight on composed: {self.ensemble_weight:.2f}"
+            f"weights this season would fit: "
+            + ", ".join(f"{m} {w:.2f}" for m, w in self.weights.items())
         )
 
 
@@ -82,14 +86,20 @@ def run_backtest(
     end_gw: int = 38,
     refit_every: int = 4,
     carryover: float = CARRYOVER_PSEUDOCOUNT,
+    frame: pd.DataFrame | None = None,
 ) -> BacktestResult:
+    """`frame` reuses an already built feature frame (it is the slow part)."""
     season = season or latest_backtestable_season()
     if train_seasons is None:
         train_seasons = training_seasons_for(season)
     all_seasons = [*train_seasons, season]
     rules = rules_for(season)
 
-    df = build_feature_frame(all_seasons, carryover_pseudocount=carryover)
+    df = (
+        build_feature_frame(all_seasons, carryover_pseudocount=carryover)
+        if frame is None
+        else frame[frame["season"].isin(all_seasons)].copy()
+    )
     fixtures = load_fixtures(all_seasons)
     teams = load_teams(all_seasons)
 
@@ -114,13 +124,19 @@ def run_backtest(
                 (fixtures["season"] != season)
                 | (fixtures["event"].notna() & (fixtures["event"] < gw))
             ]
-            predictor = PointsPredictor(rules).fit(train, fx_train, teams)
+            # Decay match weights from this deadline, not from today: otherwise an old
+            # season's matches all look ancient and shrinkage swamps the team ratings.
+            as_of = fixtures.loc[
+                (fixtures["season"] == season) & (fixtures["event"] == gw), "kickoff_time"
+            ].min()
+            predictor = PointsPredictor(rules).fit(train, fx_train, teams, as_of=as_of)
         test = df[(df["season"] == season) & (df["event"] == gw)]
         if test.empty:
             continue
         p = predictor.predict(test)
         p["form4"] = test["form4"].values
         p["ppg"] = test["ppg"].values
+        p["roll4_minutes"] = test["roll4_minutes"].values
         preds.append(p)
         console.print(f"GW{gw}: {len(p)} player-fixture predictions")
 
@@ -132,10 +148,10 @@ def run_backtest(
     # Aggregate to GW level (sums fixtures in DGWs) before scoring.
     from ..models.upcoming import dedupe_to_gw_level
 
-    for col in ("form4", "ppg"):
+    for col in ("form4", "ppg", "roll4_minutes"):
         pred[f"e_{col}"] = pred[col]  # ride along through the aggregator via e_ prefix
     gw_pred = dedupe_to_gw_level(pred)
-    gw_pred = gw_pred.rename(columns={"e_form4": "form4", "e_ppg": "ppg"})
+    gw_pred = gw_pred.rename(columns={"e_form4": "form4", "e_ppg": "ppg", "e_roll4_minutes": "roll4_minutes"})
     # form/ppg are per-GW baselines, not per-fixture sums; a DGW baseline is 2x form.
     scored = _gw_actual_frame(gw_pred, truth)
 
@@ -147,7 +163,7 @@ def run_backtest(
     # over the unfiltered frame and by the minutes model's own metrics.
     eligible = scored[scored["minutes"] > 0].copy()
 
-    ensemble_weight, summary = _fit_weight_and_score(eligible)
+    summary = _score(eligible)
     per_gw = _per_gw_metrics(eligible)
     summary["captain_top5_rate"] = _captain_hit_rate(scored)
 
@@ -155,37 +171,55 @@ def run_backtest(
         season=season,
         per_gw=per_gw,
         predictions=scored,
-        ensemble_weight=ensemble_weight,
+        weights=fit_weights(regulars(scored)),
         summary=summary,
     )
 
 
-def _fit_weight_and_score(df: pd.DataFrame) -> tuple[float, dict[str, float]]:
+def regulars(scored: pd.DataFrame) -> pd.DataFrame:
+    """Players with recent minutes: the ones anybody would consider picking.
+
+    Chosen by past minutes, never by model output, so every learner is judged on the
+    same players and weights are not tuned to the easy zeros of unused squad members.
+    """
+    return scored[scored["roll4_minutes"] >= 30]
+
+
+def _score(df: pd.DataFrame) -> dict[str, float]:
     y = df["actual"].values
-    composed = df["composed_xp"].values
-    direct = df["direct_xp"].values
-    best_w, best_mae = 0.5, np.inf
-    for w in np.linspace(0, 1, 21):
-        mae = float(np.mean(np.abs(w * composed + (1 - w) * direct - y)))
-        if mae < best_mae:
-            best_mae, best_w = mae, float(w)
-    blend = best_w * composed + (1 - best_w) * direct
-
-    def scores(pred: np.ndarray, name: str) -> dict[str, float]:
-        rho = spearmanr(pred, y).statistic if len(y) > 2 else float("nan")
-        return {
-            f"{name}_mae": float(np.mean(np.abs(pred - y))),
-            f"{name}_rmse": float(np.sqrt(np.mean((pred - y) ** 2))),
-            f"{name}_spearman": float(rho),
-        }
-
     out: dict[str, float] = {}
-    out.update(scores(blend, "xp"))
-    out.update(scores(composed, "composed"))
-    out.update(scores(direct, "direct"))
-    out.update(scores(df["form4"].values, "form4"))
-    out.update(scores(df["ppg"].values, "ppg"))
-    return best_w, out
+    columns = {"xp": "xp", **{m: f"{m}_xp" for m in LEARNERS}, "form4": "form4", "ppg": "ppg"}
+    for name, col in columns.items():
+        pred = df[col].values
+        rho = spearmanr(pred, y).statistic if len(y) > 2 else float("nan")
+        out[f"{name}_mae"] = float(np.mean(np.abs(pred - y)))
+        out[f"{name}_rmse"] = float(np.sqrt(np.mean((pred - y) ** 2)))
+        out[f"{name}_spearman"] = float(rho)
+    return out
+
+
+def run_calibration(window: int = WINDOW_GWS, refit_every: int = 4) -> dict:
+    """Refit the ensemble weights on the latest `window` completed gameweeks.
+
+    Every prediction used is walk-forward: made by models that had not seen that
+    gameweek. The window spans the season break when the current season is young.
+    """
+    fixtures = load_fixtures(available_seasons())
+    fx = fixtures[fixtures["event"].notna() & fixtures["season"].isin(SEASON_RULES)]
+    done = fx.groupby(["season", "event"])["finished"].all()
+    latest = done[done].reset_index()[["season", "event"]].tail(window)
+    frame = build_feature_frame(available_seasons())
+    parts = [
+        run_backtest(
+            season=season,
+            start_gw=int(events.min()),
+            end_gw=int(events.max()),
+            refit_every=refit_every,
+            frame=frame,
+        ).predictions
+        for season, events in latest.groupby("season")["event"]
+    ]
+    return calibrate(regulars(pd.concat(parts, ignore_index=True)))
 
 
 def _per_gw_metrics(df: pd.DataFrame) -> pd.DataFrame:
