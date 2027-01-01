@@ -1,15 +1,15 @@
 {
-  "calibrated_at": "2026-12-29T12:39:53+00:00",
+  "calibrated_at": "2027-01-01T12:55:07+00:00",
   "weights": {
-    "composed": 0.2574,
-    "direct": 0.2611,
-    "tweedie": 0.2614,
-    "hurdle": 0.2552
+    "composed": 0.2587,
+    "direct": 0.2612,
+    "tweedie": 0.2597,
+    "hurdle": 0.257
   },
   "accepted": true,
   "gameweeks": 38,
-  "rows": 9889,
-  "through": "2026-27 GW17",
-  "holdout_rmse": 2.925,
-  "holdout_rmse_equal": 2.9268
+  "rows": 9892,
+  "through": "2026-27 GW18",
+  "holdout_rmse": 2.9613,
+  "holdout_rmse_equal": 2.9634
 }
